@@ -8,9 +8,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with: { distribution: temurin, java-version: 17 }
-      - uses: android-actions/setup-android@v3
+      - run: yes | sdkmanager --licenses
       - run: sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
       - run: sudo apt-get update && sudo apt-get install -y gperf
       - id: key
@@ -30,9 +30,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with: { distribution: temurin, java-version: 17 }
-      - uses: android-actions/setup-android@v3
+      - run: yes | sdkmanager --licenses
       - uses: actions/download-artifact@v4
         with: { name: tdlib, path: core/tdlib/src/main }
       - run: ./gradlew :core:model:test :core:streaming:testDebugUnitTest :core:transport-http:testDebugUnitTest :core:players:testDebugUnitTest :core:playback:testDebugUnitTest
@@ -45,9 +45,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with: { distribution: temurin, java-version: 17 }
-      - uses: android-actions/setup-android@v3
+      - run: yes | sdkmanager --licenses
       - uses: actions/download-artifact@v4
         with: { name: tdlib, path: core/tdlib/src/main }
       - run: ./gradlew assembleProdDebug assembleDcTestDebug lintProdDebug
