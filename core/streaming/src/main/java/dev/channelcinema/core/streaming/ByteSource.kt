@@ -33,6 +33,7 @@ data class StreamingConfig(
     val readAheadMax: Long = 128L shl 20,
     val readAheadUnknown: Long = 32L shl 20,
     val stallTimeoutMs: Long = 30_000,
+    val coldStartTimeoutMs: Long = 120_000,
     val fdReleaseGraceMs: Long = 15_000,
     val resultEndGraceMs: Long = 5_000,
     val issueExpiryMs: Long = 120_000,

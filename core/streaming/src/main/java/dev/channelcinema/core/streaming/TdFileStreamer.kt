@@ -393,7 +393,8 @@ class TdFileStreamer(
                 }
                 if (deadline.expired()) throw StreamException(StreamErrorKind.STALLED, "deadline")
                 val stalledSince = maxOf(waitStart, lastProgress)
-                if (now - stalledSince > config.stallTimeoutMs * 1_000_000L) throw StreamException(StreamErrorKind.STALLED, "no progress")
+                val timeoutMs = if (downloadedSize == 0L && lastPrefix == 0L) config.coldStartTimeoutMs else config.stallTimeoutMs
+                if (now - stalledSince > timeoutMs * 1_000_000L) throw StreamException(StreamErrorKind.STALLED, "no progress")
                 val remaining = minOf(deadline.remainingNanos(), POLL_NANOS)
                 try {
                     cond.awaitNanos(maxOf(remaining, 1L))
