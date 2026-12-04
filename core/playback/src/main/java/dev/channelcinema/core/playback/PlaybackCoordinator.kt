@@ -52,7 +52,7 @@ class PlaybackSettings(
     var wifiOnly: Boolean = false,
     var allowMobileOnce: Boolean = false,
     var keepCacheMode: CachePolicy.Mode = CachePolicy.Mode.KEEP,
-    var cacheMaxBytes: Long = 2L shl 30,
+    var cacheMaxBytes: Long = 4L shl 30,
     var transportOverride: Map<PlayerId, TransportKind> = emptyMap(),
 )
 
@@ -166,6 +166,7 @@ class PlaybackCoordinator(
         if (settings.wifiOnly && isMetered() && !settings.allowMobileOnce) return PlayRequestResult.NeedMobileConfirm()
         settings.allowMobileOnce = false
 
+        runCatching { runCacheJanitor() }
         StreamService.start(context)
         val caps = effective(player)
         val transport = settings.transportOverride[player.id] ?: caps.preferredTransport
@@ -196,6 +197,7 @@ class PlaybackCoordinator(
         if (!e.inAppAllowed) return PlayRequestResult.Blocked(e.blockReason ?: BlockReason.DELETED, e.restrictionText)
         val file = fileOverride ?: r.classified!!.file
         files[file.id] = file
+        runCatching { runCacheJanitor() }
         val spec = SessionSpec(
             accountId(), item.key, file.id, e.mediaKey, file.size.takeIf { it > 0 } ?: e.length, e.mimeType, e.displayName, item.title,
             item.date * 1000, TransportKind.BUILT_IN, null, "Built-in", groupId = "builtin-" + item.key, primary = false,

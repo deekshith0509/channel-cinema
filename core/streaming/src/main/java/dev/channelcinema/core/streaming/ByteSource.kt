@@ -40,7 +40,7 @@ data class StreamingConfig(
     val httpIdleExpiryMs: Long = 600_000,
     val cacheKeepMs: Long = 24L * 3600_000,
     val cacheMaxItems: Int = 3,
-    val cacheMaxBytes: Long = 2L shl 30,
+    val cacheMaxBytes: Long = 4L shl 30,
     val diskReservePause: Long = 200L shl 20,
     val diskReserveResume: Long = 400L shl 20,
     val farProbeDistance: Long = 32L shl 20,
