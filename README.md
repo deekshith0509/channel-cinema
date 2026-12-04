@@ -17,13 +17,16 @@ An Android app that streams videos from your Telegram channels, groups, and chat
 
 ## Requirements
 
-- Android 8.0 (API 26) or higher, `arm64-v8a` or `armeabi-v7a` or `x86_64`
-- Telegram account
-- Your own `api_id` / `api_hash` from [my.telegram.org](https://my.telegram.org) → API development tools (enter them on first launch if not baked into the build)
+- Android 8.0 (API 26) or higher — `arm64-v8a`, `armeabi-v7a`, or `x86_64`
+- A Telegram account
 
 ## Install (beta)
 
-Download the latest APK from [Releases](../../releases) and sideload it. Enable *Install from unknown sources* for your file manager or browser if needed.
+1. Download the latest APK from [Releases](../../releases).
+2. Enable *Install from unknown sources* in your device settings if prompted.
+3. Install and open the app.
+4. On first launch you will be asked for a Telegram `api_id` and `api_hash`. Get a free pair at [my.telegram.org](https://my.telegram.org) → API development tools → Create application. This takes under a minute and is required by Telegram for any third-party client.
+5. Log in with your phone number (or scan a QR code from the official Telegram app).
 
 ## Building from source
 
