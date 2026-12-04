@@ -70,6 +70,7 @@ class TdFileStreamer(
     private var windowLimit = 0L
     private var windowReaderId = -1
     private var windowAppliedAt = 0L
+    private var windowProgressAt = 0L
     private var generation = 0L
     private var upstreamActive = false
     private var applyGraceUntil = 0L
@@ -177,6 +178,18 @@ class TdFileStreamer(
             val progressBefore = lastProgress
             applyState(upstream.state())
             if (lastProgress != progressBefore || waiting > 0) cond.signalAll()
+            // Window-starvation watchdog: TDLib sometimes accepts a seeking DownloadFile but keeps
+            // serving a different region (the pre-seek sequential download, an expired file
+            // reference, a routing issue). The window we asked for then never fills while
+            // downloadedSize climbs elsewhere, so global progress is not a liveness signal. If a
+            // window has had a waiter but delivered no bytes of its own for WINDOW_STALL_NANOS,
+            // cancel so the next evaluate() re-issues and forces TDLib to seek to our offset.
+            if (upstreamActive && waiting > 0 && windowOffset >= 0 &&
+                ranges.coveredEnd(windowOffset) <= windowOffset &&
+                windowAppliedAt > 0L && System.nanoTime() - windowAppliedAt > WINDOW_STALL_NANOS
+            ) {
+                cancelActive()
+            }
             evaluate()
         }
     }
@@ -203,6 +216,11 @@ class TdFileStreamer(
         }
         if (s.downloadedSize > lastDownloadedSize || s.downloadedPrefixSize > lastPrefix || s.isCompleted) {
             lastProgress = System.nanoTime()
+            // Only extend the switch-grace when bytes actually landed in the current window's region.
+            // Global downloadedSize growth (TDLib downloading a different region) must not reset this.
+            if (s.isCompleted || (windowOffset >= 0 && ranges.coveredEnd(windowOffset) > windowOffset)) {
+                windowProgressAt = lastProgress
+            }
         }
         lastDownloadedSize = s.downloadedSize
         downloadedSize = s.downloadedSize
@@ -252,7 +270,7 @@ class TdFileStreamer(
             // short grace. Without this, two readers in different regions (a container's header and its
             // trailing index) each preempt the other every cycle and neither region ever downloads.
             if (upstreamActive && windowReaderId >= 0 && windowReaderId != urgent.readerId &&
-                now - windowAppliedAt < SWITCH_GRACE_NANOS
+                now - maxOf(windowAppliedAt, windowProgressAt) < SWITCH_GRACE_NANOS
             ) {
                 return
             }
@@ -282,6 +300,7 @@ class TdFileStreamer(
         windowLimit = limit
         windowReaderId = readerId
         windowAppliedAt = System.nanoTime()
+        windowProgressAt = 0L
         upstreamActive = true
         applyGraceUntil = System.nanoTime() + APPLY_GRACE_NANOS
         upstream.download(offset, limit)
@@ -293,6 +312,7 @@ class TdFileStreamer(
             windowOffset = -1
             windowLimit = 0
             windowReaderId = -1
+            windowProgressAt = 0L
             upstream.cancel()
         }
     }
@@ -450,6 +470,7 @@ class TdFileStreamer(
         const val PRIMARY_WINDOW_NANOS = 5_000_000_000L
         const val APPLY_GRACE_NANOS = 300_000_000L
         const val POLL_NANOS = 100_000_000L
-        const val SWITCH_GRACE_NANOS = 1_500_000_000L
+        const val SWITCH_GRACE_NANOS = 8_000_000_000L
+        const val WINDOW_STALL_NANOS = 20_000_000_000L
     }
 }

@@ -36,7 +36,9 @@ jobs:
       - uses: actions/download-artifact@v4
         with: { name: tdlib, path: core/tdlib/src/main }
       - run: ./gradlew :core:model:test :core:streaming:testDebugUnitTest :core:transport-http:testDebugUnitTest :core:players:testDebugUnitTest :core:playback:testDebugUnitTest
-        env: { TG_API_ID: ${{ secrets.TG_API_ID }}, TG_API_HASH: ${{ secrets.TG_API_HASH }} }
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
 
   build:
     needs: tdlib
@@ -49,6 +51,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with: { name: tdlib, path: core/tdlib/src/main }
       - run: ./gradlew assembleProdDebug assembleDcTestDebug lintProdDebug
-        env: { TG_API_ID: ${{ secrets.TG_API_ID }}, TG_API_HASH: ${{ secrets.TG_API_HASH }} }
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
       - uses: actions/upload-artifact@v4
         with: { name: apks, path: app/build/outputs/apk }

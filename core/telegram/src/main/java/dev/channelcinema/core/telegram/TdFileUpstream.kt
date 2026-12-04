@@ -97,7 +97,7 @@ class TdFileUpstream(
         for (attempt in 0..3) {
             if (desired !== d && desired != null) return
             try {
-                publish(gateway.send(TdApi.DownloadFile(fileId, 16, d.offset, d.limit, false)))
+                publish(gateway.send(TdApi.DownloadFile(fileId, 32, d.offset, d.limit, false)))
                 return
             } catch (e: TdException) {
                 val wait = e.floodWaitSeconds
