@@ -1,0 +1,23 @@
+# Gradle
+.gradle/
+build/
+**/build/
+*.iml
+.idea/
+local.properties
+*.jks
+*.keystore
+
+# Android
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+
+# TDLib build outputs (reproduced by scripts/build-tdlib.sh)
+core/tdlib/src/main/
+
+# OS
+.DS_Store
+Thumbs.db

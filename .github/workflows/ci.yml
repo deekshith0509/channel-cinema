@@ -1,0 +1,54 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  tdlib:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: android-actions/setup-android@v3
+      - run: sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+      - run: sudo apt-get update && sudo apt-get install -y gperf
+      - id: key
+        run: echo "commit=$(grep '^TDLIB_COMMIT=' gradle.properties | cut -d= -f2)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        id: cache
+        with:
+          path: core/tdlib/src/main
+          key: tdlib-${{ steps.key.outputs.commit }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: bash scripts/build-tdlib.sh
+      - uses: actions/upload-artifact@v4
+        with: { name: tdlib, path: core/tdlib/src/main }
+
+  unit:
+    needs: tdlib
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: android-actions/setup-android@v3
+      - uses: actions/download-artifact@v4
+        with: { name: tdlib, path: core/tdlib/src/main }
+      - run: ./gradlew :core:model:test :core:streaming:testDebugUnitTest :core:transport-http:testDebugUnitTest :core:players:testDebugUnitTest :core:playback:testDebugUnitTest
+        env: { TG_API_ID: ${{ secrets.TG_API_ID }}, TG_API_HASH: ${{ secrets.TG_API_HASH }} }
+
+  build:
+    needs: tdlib
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: android-actions/setup-android@v3
+      - uses: actions/download-artifact@v4
+        with: { name: tdlib, path: core/tdlib/src/main }
+      - run: ./gradlew assembleProdDebug assembleDcTestDebug lintProdDebug
+        env: { TG_API_ID: ${{ secrets.TG_API_ID }}, TG_API_HASH: ${{ secrets.TG_API_HASH }} }
+      - uses: actions/upload-artifact@v4
+        with: { name: apks, path: app/build/outputs/apk }

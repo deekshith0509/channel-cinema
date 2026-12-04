@@ -1,0 +1,6 @@
+-keep class org.drinkless.tdlib.** { *; }
+-keep class dev.channelcinema.core.tdlib.** { *; }
+-keepclassmembers class * { @androidx.room.* <methods>; }
+-keep @androidx.room.Database class * { *; }
+-keep class androidx.media3.** { *; }
+-dontwarn org.drinkless.tdlib.**
