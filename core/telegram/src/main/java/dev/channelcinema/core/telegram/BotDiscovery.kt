@@ -22,51 +22,60 @@ class BotDiscovery(private val td: TdGateway) {
     suspend fun discover(timeoutMs: Long = 60_000L): List<DiscoveredBot> =
         withTimeout(timeoutMs) {
             val botFatherId = td.send(TdApi.SearchPublicChat("botfather")).id
+            android.util.Log.d("BotDiscovery", "BotFather chatId=$botFatherId")
+            // OpenChat tells TDLib to actively sync this chat so incoming messages land in local DB.
+            // Without it GetChatHistory only sees stale cached data and new replies never appear.
+            td.send(TdApi.OpenChat(botFatherId))
+            try {
+                val mybotsMsgId = sendText(botFatherId, "/mybots")
+                val listMsg = pollForNewMessage(botFatherId, afterMsgId = mybotsMsgId)
+                val botButtons = inlineButtons(listMsg)
+                android.util.Log.d("BotDiscovery", "listMsg=${listMsg.id} buttons=${botButtons.map { it.text }}")
+                if (botButtons.isEmpty()) return@withTimeout emptyList()
 
-            // /mybots — BotFather replies with an inline keyboard listing the user's bots
-            val mybotsMsgId = sendText(botFatherId, "/mybots")
-            // Wait for the reply: a new incoming message after mybotsMsgId
-            val listMsg = pollForNewMessage(botFatherId, afterMsgId = mybotsMsgId)
-            val botButtons = inlineButtons(listMsg)
-            if (botButtons.isEmpty()) return@withTimeout emptyList()
+                botButtons.mapNotNull { btn ->
+                    val callbackData = (btn.type as? TdApi.InlineKeyboardButtonTypeCallback)?.data
+                        ?: return@mapNotNull null
+                    android.util.Log.d("BotDiscovery", "clicking bot button '${btn.text}'")
+                    td.send(TdApi.GetCallbackQueryAnswer(
+                        botFatherId, listMsg.id,
+                        TdApi.CallbackQueryPayloadData(callbackData),
+                    ))
+                    val menuMsg = pollForBotFatherChange(botFatherId, refMsgId = listMsg.id, oldButtons = inlineButtons(listMsg))
+                    android.util.Log.d("BotDiscovery", "menuMsg=${menuMsg.id} buttons=${inlineButtons(menuMsg).map { it.text }}")
 
-            botButtons.mapNotNull { btn ->
-                val callbackData = (btn.type as? TdApi.InlineKeyboardButtonTypeCallback)?.data
-                    ?: return@mapNotNull null
+                    val tokenBtn = inlineButtons(menuMsg)
+                        .firstOrNull { it.text.contains("token", ignoreCase = true) || it.text.contains("API", ignoreCase = true) }
+                        ?: return@mapNotNull null
+                    val tokenCallbackData = (tokenBtn.type as? TdApi.InlineKeyboardButtonTypeCallback)?.data
+                        ?: return@mapNotNull null
+                    android.util.Log.d("BotDiscovery", "clicking token button '${tokenBtn.text}'")
+                    td.send(TdApi.GetCallbackQueryAnswer(
+                        botFatherId, menuMsg.id,
+                        TdApi.CallbackQueryPayloadData(tokenCallbackData),
+                    ))
+                    val tokenMsg = pollForNewMessage(botFatherId, afterMsgId = menuMsg.id)
+                    val token = tokenRegex.find(messageText(tokenMsg)) ?: return@mapNotNull null
+                    android.util.Log.d("BotDiscovery", "found token for @${btn.text.trimStart('@')}")
 
-                // Click the bot's button — BotFather sends a new message with its management menu
-                td.send(TdApi.GetCallbackQueryAnswer(
-                    botFatherId, listMsg.id,
-                    TdApi.CallbackQueryPayloadData(callbackData),
-                ))
-                // BotFather may send a new message OR edit the existing one; handle both
-                val menuMsg = pollForBotFatherChange(botFatherId, refMsgId = listMsg.id, oldButtons = inlineButtons(listMsg))
-
-                val tokenBtn = inlineButtons(menuMsg)
-                    .firstOrNull { it.text.contains("token", ignoreCase = true) || it.text.contains("API", ignoreCase = true) }
-                    ?: return@mapNotNull null
-                val tokenCallbackData = (tokenBtn.type as? TdApi.InlineKeyboardButtonTypeCallback)?.data
-                    ?: return@mapNotNull null
-
-                // Click "API Token" — BotFather sends a new message with the raw token
-                td.send(TdApi.GetCallbackQueryAnswer(
-                    botFatherId, menuMsg.id,
-                    TdApi.CallbackQueryPayloadData(tokenCallbackData),
-                ))
-                val tokenMsg = pollForNewMessage(botFatherId, afterMsgId = menuMsg.id)
-                val token = tokenRegex.find(messageText(tokenMsg)) ?: return@mapNotNull null
-
-                DiscoveredBot(username = btn.text.trimStart('@'), token = token.value)
+                    DiscoveredBot(username = btn.text.trimStart('@'), token = token.value)
+                }
+            } finally {
+                runCatching { td.send(TdApi.CloseChat(botFatherId)) }
             }
         }
 
     // ── internals ──────────────────────────────────────────────────────────────
 
-    private suspend fun sendText(chatId: Long, text: String): Long =
-        td.send(TdApi.SendMessage(
+    private suspend fun sendText(chatId: Long, text: String): Long {
+        android.util.Log.d("BotDiscovery", "sending '$text' to chat $chatId")
+        val msg = td.send(TdApi.SendMessage(
             chatId, null, null, null, null,
             TdApi.InputMessageText(TdApi.FormattedText(text, emptyArray<TdApi.TextEntity>()), null, false),
-        )).id
+        ))
+        android.util.Log.d("BotDiscovery", "sent msgId=${msg.id}")
+        return msg.id
+    }
 
     /**
      * Polls GetChatHistory until there is an incoming message with id > [afterMsgId].
@@ -78,11 +87,14 @@ class BotDiscovery(private val td: TdGateway) {
         timeoutMs: Long = 15_000L,
         pollMs: Long = 300L,
     ): TdApi.Message = withTimeout(timeoutMs) {
+        var attempt = 0
         while (true) {
-            // fromMessageId=0 returns the most recent messages; onlyLocal=false forces network fetch
             val msgs = td.send(TdApi.GetChatHistory(chatId, 0, 0, 10, false)).messages ?: emptyArray()
+            val ids = msgs.map { "${if (it.isOutgoing) "out" else "in"}:${it.id}" }
+            android.util.Log.d("BotDiscovery", "poll attempt=$attempt afterMsgId=$afterMsgId msgs=${ids}")
             val reply = msgs.filter { !it.isOutgoing && it.id > afterMsgId }.maxByOrNull { it.id }
             if (reply != null) return@withTimeout reply
+            attempt++
             delay(pollMs)
         }
         @Suppress("UNREACHABLE_CODE")
@@ -104,13 +116,14 @@ class BotDiscovery(private val td: TdGateway) {
     ): TdApi.Message = withTimeout(timeoutMs) {
         val oldTexts = oldButtons.map { it.text }.toSet()
         while (true) {
+            // Case (a): new message arrived after refMsgId
             val msgs = td.send(TdApi.GetChatHistory(chatId, 0, 0, 10, false)).messages ?: emptyArray()
-            // Case (a): new message
             val newer = msgs.filter { !it.isOutgoing && it.id > refMsgId }.maxByOrNull { it.id }
             if (newer != null) return@withTimeout newer
-            // Case (b): refMsg was edited — buttons changed
-            val current = msgs.firstOrNull { it.id == refMsgId }
-            if (current != null) {
+            // Case (b): BotFather edited refMsg in-place (management menu replaces bot list).
+            // GetMessage fetches the current local copy, which TDLib updates on UpdateMessageEdited.
+            val current = runCatching { td.send(TdApi.GetMessage(chatId, refMsgId)) }.getOrNull()
+            if (current != null && !current.isOutgoing) {
                 val newTexts = inlineButtons(current).map { it.text }.toSet()
                 if (newTexts != oldTexts && newTexts.isNotEmpty()) return@withTimeout current
             }
