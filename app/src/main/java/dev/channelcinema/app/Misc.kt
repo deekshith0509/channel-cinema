@@ -306,6 +306,41 @@ fun SettingsScreen(graph: AppGraph, onTestLab: () -> Unit) {
         if (channelReady) Text("Cache channel configured.", style = MaterialTheme.typography.bodySmall)
         if (botStatus.isNotEmpty()) Text(botStatus, style = MaterialTheme.typography.bodySmall)
 
+        // ── Storage ──────────────────────────────────────────────────────────
+        Text("Storage", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 12.dp))
+        var storageStats by remember { mutableStateOf<AppGraph.StorageStats?>(null) }
+        var clearingStorage by remember { mutableStateOf(false) }
+        fun reloadStats() { scope.launch { storageStats = graph.storageStats() } }
+        LaunchedEffect(Unit) { reloadStats() }
+        val ss = storageStats
+        if (ss == null) {
+            Text("Calculating…", style = MaterialTheme.typography.bodySmall)
+        } else {
+            StorageRow("TDLib streaming buffer", "Video data buffered by TDLib during playback. Re-fetched on next play — safe to clear.", ss.tdlibMedia, !clearingStorage) {
+                clearingStorage = true; scope.launch { graph.clearTdlibMedia(); reloadStats(); clearingStorage = false }
+            }
+            StorageRow("TDLib session database", "Account auth + message index. Do not clear — requires re-login.", ss.tdlibDb, false) {}
+            StorageRow("Bot sessions", "One TDLib session per bot token. Grows once then stays constant.", ss.botSessions, false) {}
+            StorageRow("Bot forward cache", "Messages forwarded to your cache channel for bot-accelerated streaming.", ss.botCache, !clearingStorage) {
+                clearingStorage = true; scope.launch { graph.clearBotCache(); reloadStats(); clearingStorage = false }
+            }
+            StorageRow("Logs & app cache", "Redacted diagnostic logs, thumbnail cache, sync scratch.", ss.logs + ss.appCache, !clearingStorage) {
+                clearingStorage = true; scope.launch { graph.clearAppLogs(); reloadStats(); clearingStorage = false }
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("Total on-device", style = MaterialTheme.typography.bodyMedium)
+                Text(fmtSize(ss.total), style = MaterialTheme.typography.bodyMedium)
+            }
+            OutlinedButton(
+                onClick = {
+                    clearingStorage = true
+                    scope.launch { graph.clearTdlibMedia(); graph.clearBotCache(); graph.clearAppLogs(); reloadStats(); clearingStorage = false }
+                },
+                enabled = !clearingStorage,
+                modifier = Modifier.padding(top = 4.dp),
+            ) { Text(if (clearingStorage) "Clearing…" else "Clear all media caches") }
+        }
+
         Text("Diagnostics", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 12.dp))
         OutlinedButton(onClick = onTestLab) { Text("Test Lab") }
         OutlinedButton(onClick = {
@@ -325,6 +360,20 @@ fun SettingsScreen(graph: AppGraph, onTestLab: () -> Unit) {
     if (confirmLogout) AlertDialog(onDismissRequest = { confirmLogout = false }, title = { Text("Log out?") }, text = { Text("All local data for this account will be deleted. Restart the app to log in again.") },
         confirmButton = { TextButton(onClick = { confirmLogout = false; scope.launch { graph.auth.logOut() } }) { Text("Log out") } },
         dismissButton = { TextButton(onClick = { confirmLogout = false }) { Text("Cancel") } })
+}
+
+@Composable
+private fun StorageRow(label: String, description: String, bytes: Long, canClear: Boolean, onClear: () -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+            Text(fmtSize(bytes), style = MaterialTheme.typography.bodyMedium)
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(description, Modifier.weight(1f).padding(end = 8.dp), style = MaterialTheme.typography.bodySmall)
+            if (canClear) TextButton(onClick = onClear, modifier = Modifier.padding(0.dp)) { Text("Clear") }
+        }
+    }
 }
 
 private class SynthStream(override val sessionId: String, val src: SyntheticByteSource) : HttpStream {

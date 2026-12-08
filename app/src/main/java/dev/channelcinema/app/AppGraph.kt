@@ -131,6 +131,48 @@ class AppGraph(val app: Application, val slot: String = "main") {
     }
     val logFile = File(app.noBackupFilesDir, "logs/app-session.log")
 
+    // ── Storage management ────────────────────────────────────────────────────
+
+    data class StorageStats(
+        val tdlibMedia: Long,
+        val tdlibDb: Long,
+        val botSessions: Long,
+        val botCache: Long,
+        val logs: Long,
+        val appCache: Long,
+    ) {
+        val total get() = tdlibMedia + tdlibDb + botSessions + botCache + logs + appCache
+    }
+
+    suspend fun storageStats(): StorageStats = withContext(Dispatchers.IO) {
+        fun File.du(): Long = if (exists()) walkTopDown().filter { it.isFile }.sumOf { it.length() } else 0L
+        StorageStats(
+            tdlibMedia = File(app.noBackupFilesDir, "tdlib/$slot/files").du(),
+            tdlibDb = File(app.noBackupFilesDir, "tdlib/$slot/db").du(),
+            botSessions = File(app.noBackupFilesDir, "bots/$slot").du(),
+            botCache = File(app.noBackupFilesDir, "botcache").du(),
+            logs = File(app.noBackupFilesDir, "logs").du(),
+            appCache = app.cacheDir.du(),
+        )
+    }
+
+    /** Deletes TDLib's local media buffer (temp downloads, cached videos). Re-fetched on next play. */
+    suspend fun clearTdlibMedia() = withContext(Dispatchers.IO) {
+        File(app.noBackupFilesDir, "tdlib/$slot/files").apply { deleteRecursively(); mkdirs() }
+    }
+
+    /** Deletes the bot forward-cache (pre-forwarded messages). Re-built on next play. */
+    suspend fun clearBotCache() = withContext(Dispatchers.IO) {
+        File(app.noBackupFilesDir, "botcache").apply { deleteRecursively(); mkdirs() }
+        botSettings.clearForwardCache()
+    }
+
+    /** Deletes diagnostic logs and the app cache dir (thumbnails, sync scratch). */
+    suspend fun clearAppLogs() = withContext(Dispatchers.IO) {
+        File(app.noBackupFilesDir, "logs").apply { deleteRecursively(); mkdirs() }
+        app.cacheDir.listFiles()?.filter { it.name != "sync" }?.forEach { it.deleteRecursively() }
+    }
+
     data class ApiCreds(val id: Int, val hash: String)
 
     private fun loadCreds(): ApiCreds? =
