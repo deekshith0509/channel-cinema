@@ -50,13 +50,13 @@ jobs:
           yes | sdkmanager --licenses
           sdkmanager "ndk;27.2.12479018"
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
       - if: steps.aar.outputs.cache-hit != 'true'
         working-directory: tgfast
         run: go install golang.org/x/mobile/cmd/gomobile@latest
       - if: steps.aar.outputs.cache-hit != 'true'
         name: Build tgfast.aar (all ABIs)
         env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/27.2.12479018
           GOFLAGS: -p=2
           TGFAST_GCFLAGS: ''
         run: bash scripts/build-tgfast.sh
