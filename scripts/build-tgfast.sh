@@ -26,6 +26,9 @@ cd "$TGFAST_DIR"
 # TGFAST_TARGET=android/arm64 for a fast device-local build on a low-memory host.
 TARGET="${TGFAST_TARGET:-android}"
 
+echo "→ Initialising gomobile…"
+gomobile init
+
 echo "→ Downloading Go modules…"
 go mod download
 
