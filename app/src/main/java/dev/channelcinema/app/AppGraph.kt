@@ -11,6 +11,9 @@ import dev.channelcinema.core.database.ListEntity
 import dev.channelcinema.core.database.SessionLogEntity
 import dev.channelcinema.core.model.ListKind
 import dev.channelcinema.core.model.LogRedactor
+import dev.channelcinema.core.botengine.BotEngine
+import dev.channelcinema.core.botengine.BotFileUpstream
+import dev.channelcinema.core.playback.BotUpstreamProvider
 import dev.channelcinema.core.playback.PlaybackCoordinator
 import dev.channelcinema.core.playback.PlaybackSettings
 import dev.channelcinema.core.playback.StreamService
@@ -19,6 +22,7 @@ import dev.channelcinema.core.database.SeriesRepository
 import dev.channelcinema.core.sync.SavedMessagesSync
 import dev.channelcinema.core.telegram.AuthManager
 import dev.channelcinema.core.telegram.AuthUi
+import dev.channelcinema.core.telegram.BotChannelSetup
 import dev.channelcinema.core.telegram.ChatCache
 import dev.channelcinema.core.telegram.EligibilityChecker
 import dev.channelcinema.core.telegram.Indexer
@@ -43,6 +47,80 @@ class AppGraph(val app: Application, val slot: String = "main") {
     private val vault = KeyVault(app)
     val prefs = app.getSharedPreferences("settings_$slot", Context.MODE_PRIVATE)
     val accountId = MutableStateFlow(0L)
+
+    // ── Bot streaming ─────────────────────────────────────────────────────────
+    val botSettings = BotSettings(vault, prefs)
+
+    /** Live bot engine; null until the first token is added via [initBotEngine]. */
+    @Volatile var botEngine: BotEngine? = null
+        private set
+
+    val botChannelSetup by lazy { BotChannelSetup(td) }
+
+    /**
+     * Creates (or reuses) the bot engine and adds [tokens] to its pool.
+     * Suspends until all bots are authorized. Returns the number of bots now live.
+     * Safe to call multiple times; existing bots are not removed.
+     */
+    suspend fun initBotEngine(tokens: List<String>): Int = withContext(Dispatchers.IO) {
+        val creds = creds.value ?: return@withContext 0
+        val sessionDir = File(app.noBackupFilesDir, "bots/$slot").also { it.mkdirs() }.absolutePath
+        val engine = botEngine ?: BotEngine.create(creds.id, creds.hash, sessionDir).also { botEngine = it }
+        for (token in tokens) {
+            runCatching { engine.addBot(token) }
+        }
+        engine.botCount.toInt()
+    }
+
+    /**
+     * Creates the private cache channel, promotes all bots to admin, and stores the channel ID.
+     * Requires bots to already be in [botSettings].
+     */
+    suspend fun setupBotChannel(): Long {
+        val channelId = botChannelSetup.createCacheChannel()
+        val tokens = botSettings.loadBotTokens()
+        val bots = botChannelSetup.addBots(channelId, tokens)
+        botSettings.cacheChannelId = channelId
+        botSettings.clearForwardCache()
+        return channelId
+    }
+
+    private fun buildBotUpstreamProvider(): BotUpstreamProvider? {
+        if (!botSettings.enabled) return null
+        val channelId = botSettings.cacheChannelId
+        if (channelId == 0L) return null
+        val engine = botEngine ?: return null
+        val rawChannelId = BotFileUpstream.toRawChannelId(channelId)
+
+        return BotUpstreamProvider { file, chatId, messageId ->
+            val cacheMessageId = botSettings.getCacheMessageId(chatId, messageId)
+            if (cacheMessageId == null) {
+                // Trigger async forward; this play falls back to TDLib
+                scope.launch(Dispatchers.IO) {
+                    runCatching {
+                        val fwdId = botChannelSetup.forwardForStreaming(channelId, chatId, messageId)
+                        botSettings.setCacheMessageId(chatId, messageId, fwdId)
+                    }
+                }
+                return@BotUpstreamProvider null
+            }
+            val cacheFile = File(app.noBackupFilesDir, "botcache/$cacheMessageId.bin")
+            cacheFile.parentFile?.mkdirs()
+            BotFileUpstream(
+                engine = engine,
+                channelId = rawChannelId,
+                messageId = cacheMessageId,
+                length = file.size,
+                cacheFile = cacheFile,
+                scope = scope,
+            )
+        }
+    }
+
+    /** Call after bot tokens or enabled state changes to rebuild the provider. */
+    fun refreshBotProvider() {
+        playback.botProvider = buildBotUpstreamProvider()
+    }
     val logFile = File(app.noBackupFilesDir, "logs/app-session.log")
 
     data class ApiCreds(val id: Int, val hash: String)
@@ -123,6 +201,11 @@ class AppGraph(val app: Application, val slot: String = "main") {
     fun start() {
         StreamService.Holder.coordinator = playback
         scheduleJanitor(app)
+        // Resume bot engine if tokens were saved from a previous session.
+        val savedTokens = botSettings.loadBotTokens()
+        if (savedTokens.isNotEmpty()) {
+            scope.launch { initBotEngine(savedTokens); refreshBotProvider() }
+        }
         startAuthIfReady()
         scope.launch { td.updates.collect { u -> onUpdate(u) } }
         scope.launch {

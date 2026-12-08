@@ -30,8 +30,43 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: tdlib, path: core/tdlib/src/main }
 
+  tgfast:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: key
+        run: echo "hash=${{ hashFiles('tgfast/**/*.go', 'tgfast/go.mod', 'tgfast/go.sum', 'scripts/build-tgfast.sh') }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        id: aar
+        with:
+          path: core/botengine/libs/tgfast.aar
+          key: tgfast-aar-${{ steps.key.outputs.hash }}
+      - if: steps.aar.outputs.cache-hit != 'true'
+        uses: actions/setup-go@v5
+        with: { go-version: stable, cache-dependency-path: tgfast/go.sum }
+      - if: steps.aar.outputs.cache-hit != 'true'
+        uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 17 }
+      - if: steps.aar.outputs.cache-hit != 'true'
+        run: |
+          yes | sdkmanager --licenses
+          sdkmanager "ndk;27.2.12479018"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - if: steps.aar.outputs.cache-hit != 'true'
+        working-directory: tgfast
+        run: go install golang.org/x/mobile/cmd/gomobile@latest
+      - if: steps.aar.outputs.cache-hit != 'true'
+        name: Build tgfast.aar (all ABIs)
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/27.2.12479018
+          GOFLAGS: -p=2
+          TGFAST_GCFLAGS: ''
+        run: bash scripts/build-tgfast.sh
+      - uses: actions/upload-artifact@v4
+        with: { name: tgfast, path: core/botengine/libs/tgfast.aar }
+
   apk:
-    needs: tdlib
+    needs: [tdlib, tgfast]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -43,6 +78,9 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with: { name: tdlib, path: core/tdlib/src/main }
+
+      - uses: actions/download-artifact@v4
+        with: { name: tgfast, path: core/botengine/libs }
 
       - name: Decode keystore
         run: |

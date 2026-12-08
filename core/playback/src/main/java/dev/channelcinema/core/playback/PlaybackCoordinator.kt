@@ -26,6 +26,7 @@ import dev.channelcinema.core.players.PlayerOutcome
 import dev.channelcinema.core.players.SubtitleRef
 import dev.channelcinema.core.streaming.CacheEntry
 import dev.channelcinema.core.streaming.CachePolicy
+import dev.channelcinema.core.streaming.FileUpstream
 import dev.channelcinema.core.streaming.StreamingConfig
 import dev.channelcinema.core.streaming.TdFileStreamer
 import dev.channelcinema.core.telegram.EligibilityChecker
@@ -56,6 +57,15 @@ class PlaybackSettings(
     var transportOverride: Map<PlayerId, TransportKind> = emptyMap(),
 )
 
+/**
+ * Optional factory injected from the app layer.
+ * Returns a bot-backed [FileUpstream] for the given file, or null to fall back to TDLib.
+ * Called synchronously from [PlaybackCoordinator.streamerFor]; must not block.
+ */
+fun interface BotUpstreamProvider {
+    fun get(file: TdApi.File, chatId: Long, messageId: Long): FileUpstream?
+}
+
 /** Ties eligibility, sessions, transports and player adapters together (§8.4). */
 class PlaybackCoordinator(
     private val context: Context,
@@ -68,7 +78,10 @@ class PlaybackCoordinator(
     private val isMetered: () -> Boolean,
     private val accountId: () -> Long,
     private val logSink: (String, String, String) -> Unit,
+    botUpstreamProvider: BotUpstreamProvider? = null,
 ) {
+    /** Mutable so the app layer can swap it in after engine initialization. */
+    @Volatile var botProvider: BotUpstreamProvider? = botUpstreamProvider
     private val files = ConcurrentHashMap<Int, TdApi.File>()
     private val streamers = ConcurrentHashMap<Int, TdFileStreamer>()
     private val openedMessages = Collections.newSetFromMap(ConcurrentHashMap<Long, Boolean>())
@@ -99,12 +112,13 @@ class PlaybackCoordinator(
         val fileId = s.spec.fileId
         streamers[fileId]?.let { return it.retain() }
         val file = files[fileId] ?: error("no file for $fileId")
-        val upstream = TdFileUpstream(gateway, scope, file) {
-            runCatching {
-                val m = gateway.send(TdApi.GetMessage(s.spec.item.chatId, s.spec.item.messageId))
-                eligibilityFileId(m)
-            }.getOrNull()
-        }
+        val upstream: FileUpstream = botProvider?.get(file, s.spec.item.chatId, s.spec.item.messageId)
+            ?: TdFileUpstream(gateway, scope, file) {
+                runCatching {
+                    val m = gateway.send(TdApi.GetMessage(s.spec.item.chatId, s.spec.item.messageId))
+                    eligibilityFileId(m)
+                }.getOrNull()
+            }
         val item = s.spec.item
         val dur = null as Int?
         TdFileStreamer(upstream, s.spec.length, s.spec.mimeType, s.spec.displayName, config, dur, isMetered).also {

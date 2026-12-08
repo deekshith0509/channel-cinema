@@ -104,6 +104,7 @@ dependencies {
     implementation(project(":core:transport-http"))
     implementation(project(":core:players"))
     implementation(project(":core:playback"))
+    implementation(project(":core:botengine"))
     implementation(project(":core:mediainfo"))
     implementation(project(":core:sync"))
 

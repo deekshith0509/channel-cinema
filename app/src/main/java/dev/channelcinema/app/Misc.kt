@@ -164,6 +164,78 @@ fun SettingsScreen(graph: AppGraph, onTestLab: () -> Unit) {
             OutlinedButton(onClick = { scope.launch { syncMsg = runCatching { "Synced ${graph.sync.syncNow()} items" }.getOrElse { "Sync failed: ${it.message}" } } }) { Text("Sync now") }
             Text(syncMsg)
         }
+        // ── Bot Streaming ─────────────────────────────────────────────────────
+        Text("Bot Streaming", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 12.dp))
+        Text(
+            "Add Telegram bot tokens to accelerate downloads via a private bot pool. " +
+                "Bots run on-device — no external server required.",
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.padding(bottom = 4.dp),
+        )
+        var botEnabled by remember { mutableStateOf(graph.botSettings.enabled) }
+        var botTokenInput by remember { mutableStateOf("") }
+        var botTokens by remember { mutableStateOf(graph.botSettings.loadBotTokens()) }
+        var botStatus by remember { mutableStateOf("") }
+        val channelReady = graph.botSettings.cacheChannelId != 0L
+
+        Toggle("Use bot streaming", botEnabled) {
+            botEnabled = it
+            graph.botSettings.enabled = it
+            graph.refreshBotProvider()
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(
+                value = botTokenInput,
+                onValueChange = { botTokenInput = it },
+                label = { Text("Bot token") },
+                placeholder = { Text("1234567890:ABCDEF…") },
+                modifier = Modifier.weight(1f),
+                singleLine = true,
+            )
+            Button(
+                onClick = {
+                    val token = botTokenInput.trim()
+                    if (token.isBlank()) return@Button
+                    val updated = (botTokens + token).distinct()
+                    botTokens = updated
+                    graph.botSettings.saveBotTokens(updated)
+                    botTokenInput = ""
+                    botStatus = "Connecting…"
+                    scope.launch {
+                        val count = graph.initBotEngine(listOf(token))
+                        graph.refreshBotProvider()
+                        botStatus = "$count bot(s) live"
+                    }
+                },
+            ) { Text("Add") }
+        }
+        if (botTokens.isNotEmpty()) {
+            botTokens.forEach { token ->
+                Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    Text("…${token.takeLast(10)}", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                    TextButton(onClick = {
+                        val updated = botTokens.filter { it != token }
+                        botTokens = updated
+                        graph.botSettings.saveBotTokens(updated)
+                    }) { Text("Remove") }
+                }
+            }
+        }
+        OutlinedButton(
+            onClick = {
+                botStatus = "Setting up cache channel…"
+                scope.launch {
+                    botStatus = runCatching {
+                        val id = graph.setupBotChannel()
+                        "Cache channel ready (id $id)"
+                    }.getOrElse { "Setup failed: ${it.message}" }
+                }
+            },
+            enabled = botTokens.isNotEmpty(),
+        ) { Text(if (channelReady) "Re-create cache channel" else "Create cache channel") }
+        if (channelReady) Text("Cache channel configured.", style = MaterialTheme.typography.bodySmall)
+        if (botStatus.isNotEmpty()) Text(botStatus, style = MaterialTheme.typography.bodySmall)
+
         Text("Diagnostics", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 12.dp))
         OutlinedButton(onClick = onTestLab) { Text("Test Lab") }
         OutlinedButton(onClick = {

@@ -10,10 +10,12 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import dev.channelcinema.core.model.EndReason
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -25,6 +27,8 @@ import kotlinx.coroutines.launch
 class StreamService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var wifiLock: WifiManager.WifiLock? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var monitorJob: Job? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -40,25 +44,32 @@ class StreamService : Service() {
                 .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "tgplayer:stream")
                 .also { it.acquire() }
         }
+        if (wakeLock == null) {
+            wakeLock = (getSystemService(POWER_SERVICE) as PowerManager)
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "tgplayer:stream")
+                .also { it.acquire(90 * 60 * 1000L) } // 90-minute safety cap
+        }
         startForeground(NOTIF_ID, build("Starting stream", ""), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
-        scope.launch {
-            while (isActive) {
-                val c = Holder.coordinator
-                val active = c?.sessions?.active?.value.orEmpty().filter { it.primary }
-                if (active.isEmpty()) {
-                    delay(2000)
-                    if (Holder.coordinator?.sessions?.active?.value.orEmpty().none { it.primary }) {
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                        stopSelf()
-                        return@launch
+        if (monitorJob?.isActive != true) {
+            monitorJob = scope.launch {
+                while (isActive) {
+                    val c = Holder.coordinator
+                    val active = c?.sessions?.active?.value.orEmpty().filter { it.primary }
+                    if (active.isEmpty()) {
+                        delay(2000)
+                        if (Holder.coordinator?.sessions?.active?.value.orEmpty().none { it.primary }) {
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                            stopSelf()
+                            return@launch
+                        }
+                    } else {
+                        val s = active.first()
+                        val snap = c!!.sessions.primaries().firstOrNull()?.snapshot()
+                        val ahead = (snap?.prefixAtPlayhead ?: 0L) shr 20
+                        getSystemService(NotificationManager::class.java).notify(NOTIF_ID, build("Streaming to ${s.playerLabel} \u00B7 ${s.title}", "Buffered $ahead MB ahead"))
                     }
-                } else {
-                    val s = active.first()
-                    val snap = c!!.sessions.primaries().firstOrNull()?.snapshot()
-                    val ahead = (snap?.prefixAtPlayhead ?: 0L) shr 20
-                    getSystemService(NotificationManager::class.java).notify(NOTIF_ID, build("Streaming to ${s.playerLabel} \u00B7 ${s.title}", "Buffered $ahead MB ahead"))
+                    delay(1000)
                 }
-                delay(1000)
             }
         }
         return START_NOT_STICKY
@@ -83,6 +94,8 @@ class StreamService : Service() {
         scope.cancel()
         wifiLock?.takeIf { it.isHeld }?.release()
         wifiLock = null
+        wakeLock?.takeIf { it.isHeld }?.release()
+        wakeLock = null
         super.onDestroy()
     }
 

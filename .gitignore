@@ -21,3 +21,10 @@ core/tdlib/src/main/
 # OS
 .DS_Store
 Thumbs.db
+
+# gomobile-generated tgfast binding (built by scripts/build-tgfast.sh or the tgfast CI job)
+core/botengine/libs/tgfast.aar
+core/botengine/libs/tgfast-sources.jar
+
+# graphify knowledge-graph output (generated, not for version control)
+graphify-out/

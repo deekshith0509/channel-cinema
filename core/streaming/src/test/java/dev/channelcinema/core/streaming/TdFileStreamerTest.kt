@@ -150,6 +150,27 @@ class TdFileStreamerTest {
     }
 
     @Test
+    fun starvedReaderBailsWhileAnotherRegionDownloads() {
+        // TDLib shape: a seek is "accepted" but a different region keeps downloading, so global
+        // progress climbs forever while the reader's own region never fills. Pre-fix, the stall
+        // timer keyed off global progress and the reader hung until its read deadline. Post-fix,
+        // the per-reader timer bails on stallTimeoutMs.
+        val cfg = StreamingConfig(stallTimeoutMs = 600, tickMs = 50)
+        val up = FakeUpstream(64 * mb, bytesPerSecond = 200_000_000).also { it.pinToStart = true; upstream = it }
+        val s = TdFileStreamer(up, 64 * mb, "video/mp4", "s.mp4", cfg).also { streamer = it }
+        val r = s.newReader()
+        val t0 = System.currentTimeMillis()
+        try {
+            r.read(60 * mb, ByteArray(4096), 0, 4096, ReadMode.FULL, Deadline.afterMillis(30_000))
+            fail("expected STALLED; reader at 60MB never fills while region 0 downloads")
+        } catch (e: StreamException) {
+            assertEquals(StreamErrorKind.STALLED, e.kind)
+        }
+        val elapsed = System.currentTimeMillis() - t0
+        assertTrue("took ${elapsed}ms; must bail on the per-reader stall timeout, not the 30s deadline", elapsed < 10_000)
+    }
+
+    @Test
     fun accessLostFailureWakesWaiters() {
         val up = FakeUpstream(8 * mb, bytesPerSecond = 1).also { upstream = it }
         val s = TdFileStreamer(up, 8 * mb, "video/mp4", "s.mp4", StreamingConfig(stallTimeoutMs = 60_000, tickMs = 50)).also { streamer = it }

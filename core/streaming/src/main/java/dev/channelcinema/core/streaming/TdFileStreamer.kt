@@ -71,6 +71,7 @@ class TdFileStreamer(
     private var windowReaderId = -1
     private var windowAppliedAt = 0L
     private var windowProgressAt = 0L
+    private var lastWindowCoveredEnd = 0L
     private var generation = 0L
     private var upstreamActive = false
     private var applyGraceUntil = 0L
@@ -84,6 +85,7 @@ class TdFileStreamer(
     private var downloadPaused = false
     private var waiting = 0
     private var downloadedSize = 0L
+    private var pendingReset = false
     private var scheduler: ScheduledExecutorService? = null
     private val refs = AtomicInteger(0)
 
@@ -146,6 +148,11 @@ class TdFileStreamer(
         windowOffset = -1
         windowLimit = 0
         applyGraceUntil = 0
+        // Stop the in-flight download so it cannot keep filling ranges that point at a file the app
+        // is about to delete, and ignore every upstream update until the next reader demand issues a
+        // fresh download — any update arriving in that gap still describes the pre-delete file.
+        pendingReset = true
+        upstream.cancel()
         closeChannel()
         cond.signalAll()
     }
@@ -185,8 +192,8 @@ class TdFileStreamer(
             // window has had a waiter but delivered no bytes of its own for WINDOW_STALL_NANOS,
             // cancel so the next evaluate() re-issues and forces TDLib to seek to our offset.
             if (upstreamActive && waiting > 0 && windowOffset >= 0 &&
-                ranges.coveredEnd(windowOffset) <= windowOffset &&
-                windowAppliedAt > 0L && System.nanoTime() - windowAppliedAt > WINDOW_STALL_NANOS
+                windowAppliedAt > 0L &&
+                System.nanoTime() - maxOf(windowAppliedAt, windowProgressAt) > WINDOW_STALL_NANOS
             ) {
                 cancelActive()
             }
@@ -201,6 +208,9 @@ class TdFileStreamer(
             closeChannel()
             channelPath = s.localPath
         }
+        // After onFileDeleted() every pending/stale update still describes the pre-delete file; drop
+        // them until the next fresh download (apply) lifts the gate.
+        if (pendingReset) return
         if (s.downloadedSize < lastDownloadedSize || (s.downloadedSize == 0L && !s.isCompleted && ranges.totalBytes() > 0)) {
             ranges.clear()
             lastPrefix = 0
@@ -216,11 +226,18 @@ class TdFileStreamer(
         }
         if (s.downloadedSize > lastDownloadedSize || s.downloadedPrefixSize > lastPrefix || s.isCompleted) {
             lastProgress = System.nanoTime()
-            // Only extend the switch-grace when bytes actually landed in the current window's region.
-            // Global downloadedSize growth (TDLib downloading a different region) must not reset this.
-            if (s.isCompleted || (windowOffset >= 0 && ranges.coveredEnd(windowOffset) > windowOffset)) {
-                windowProgressAt = lastProgress
+            // Extend the switch-grace only when the CURRENT window's own coverage strictly advances.
+            // The old check merely asked whether the window had *any* coverage, so global
+            // downloadedSize growth (TDLib filling a different reader's region) kept re-bumping this
+            // and could starve a second reader after a seek — it could never win preemption.
+            if (windowOffset >= 0) {
+                val cov = ranges.coveredEnd(windowOffset)
+                if (cov > lastWindowCoveredEnd) {
+                    lastWindowCoveredEnd = cov
+                    windowProgressAt = lastProgress
+                }
             }
+            if (s.isCompleted) windowProgressAt = lastProgress
         }
         lastDownloadedSize = s.downloadedSize
         downloadedSize = s.downloadedSize
@@ -257,6 +274,9 @@ class TdFileStreamer(
             cancelActive()
             return
         }
+        // While a delete reset is pending, do not let read-ahead re-open a download into the file
+        // being deleted; wait for a real reader demand to drive the first fresh download.
+        if (pendingReset && demands.isEmpty()) return
         val now = System.nanoTime()
         val urgent = demands.values.maxByOrNull { it.t }
         if (urgent != null) {
@@ -295,12 +315,15 @@ class TdFileStreamer(
 
     private fun apply(offset: Long, limit: Long, readerId: Int) {
         if (limit <= 0) return
+        // This fresh download defines new content; subsequent upstream updates are trustworthy again.
+        pendingReset = false
         generation++
         windowOffset = offset
         windowLimit = limit
         windowReaderId = readerId
         windowAppliedAt = System.nanoTime()
         windowProgressAt = 0L
+        lastWindowCoveredEnd = ranges.coveredEnd(offset)
         upstreamActive = true
         applyGraceUntil = System.nanoTime() + APPLY_GRACE_NANOS
         upstream.download(offset, limit)
@@ -355,6 +378,9 @@ class TdFileStreamer(
         var lastQuery = 0L
         var lastDiag = 0L
         var registered = false
+        var lastLocalAdvance = waitStart
+        var winTrackOffset = Long.MIN_VALUE
+        var winTrackCov = 0L
         lock.lock()
         try {
             while (true) {
@@ -383,6 +409,20 @@ class TdFileStreamer(
                     return got
                 }
                 val now = System.nanoTime()
+                // Per-reader liveness: reset the stall clock only when the download window that
+                // targets THIS reader's position advances its own coverage. Global progress (TDLib
+                // filling another reader's region) must not keep a starved reader alive — that was
+                // the root cause of the indefinite "buffering forever" hang.
+                if (insideActiveWindow(pos)) {
+                    val cov = ranges.coveredEnd(windowOffset)
+                    if (windowOffset != winTrackOffset) {
+                        winTrackOffset = windowOffset
+                        winTrackCov = cov
+                    } else if (cov > winTrackCov) {
+                        winTrackCov = cov
+                        lastLocalAdvance = now
+                    }
+                }
                 if (!registered) {
                     demands[id] = Demand(id, pos, now)
                     registered = true
@@ -412,9 +452,8 @@ class TdFileStreamer(
                     }
                 }
                 if (deadline.expired()) throw StreamException(StreamErrorKind.STALLED, "deadline")
-                val stalledSince = maxOf(waitStart, lastProgress)
                 val timeoutMs = if (downloadedSize == 0L && lastPrefix == 0L) config.coldStartTimeoutMs else config.stallTimeoutMs
-                if (now - stalledSince > timeoutMs * 1_000_000L) throw StreamException(StreamErrorKind.STALLED, "no progress")
+                if (now - lastLocalAdvance > timeoutMs * 1_000_000L) throw StreamException(StreamErrorKind.STALLED, "no progress")
                 val remaining = minOf(deadline.remainingNanos(), POLL_NANOS)
                 try {
                     cond.awaitNanos(maxOf(remaining, 1L))
@@ -471,6 +510,6 @@ class TdFileStreamer(
         const val APPLY_GRACE_NANOS = 300_000_000L
         const val POLL_NANOS = 100_000_000L
         const val SWITCH_GRACE_NANOS = 8_000_000_000L
-        const val WINDOW_STALL_NANOS = 20_000_000_000L
+        const val WINDOW_STALL_NANOS = 8_000_000_000L
     }
 }

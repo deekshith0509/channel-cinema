@@ -39,6 +39,15 @@ class FakeUpstream(
     val prefixQueries = AtomicInteger()
     val updatesDelivered = AtomicInteger()
 
+    /**
+     * When true, every [download] is redirected to serve from the file start regardless of the
+     * requested offset — simulating TDLib accepting a seeking DownloadFile but continuing to serve
+     * a different region. This is the shape that used to hang a reader waiting on the requested
+     * region while global progress kept climbing elsewhere.
+     */
+    @Volatile
+    var pinToStart = false
+
     private val worker = Thread({ run() }, "fake-upstream").apply { isDaemon = true; start() }
 
     private fun run() {
@@ -101,9 +110,11 @@ class FakeUpstream(
 
     override fun download(offset: Long, limit: Long) {
         synchronized(lock) {
-            winOffset = offset
-            winEnd = if (limit == 0L) length else minOf(length, offset + limit)
-            pos = offset
+            val servedOffset = if (pinToStart) 0L else offset
+            val servedLimit = if (pinToStart) length else limit
+            winOffset = servedOffset
+            winEnd = if (servedLimit == 0L) length else minOf(length, servedOffset + servedLimit)
+            pos = servedOffset
             active = true
             gen++
             dirty = true
@@ -116,6 +127,7 @@ class FakeUpstream(
         cancelCalls.incrementAndGet()
         synchronized(lock) {
             active = false
+            gen++   // discard any chunk already captured before this cancel
             dirty = true
             lock.notifyAll()
         }
