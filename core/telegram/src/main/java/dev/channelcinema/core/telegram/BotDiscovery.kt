@@ -12,27 +12,28 @@ import org.drinkless.tdlib.TdApi
 data class DiscoveredBot(val username: String, val token: String)
 
 /**
- * Discovers all bots owned by the signed-in user by automating a @BotFather conversation:
- *   /mybots → bot list keyboard → per-bot "API Token" → token parsed from the reply.
+ * Discovers all bots owned by the signed-in user by automating a @BotFather conversation.
  *
- * Mechanism: we subscribe to the live [TdGateway.updates] flow BEFORE sending anything, using
- * onSubscription (not onStart — onStart runs before the subscriber is actually registered on a
- * replay=0 SharedFlow, so the race survives). BotFather updates are funnelled into an unlimited
- * channel; the conversation body consumes from the channel and re-reads authoritative content with
- * GetMessage. GetChatHistory polling was unreliable here — BotFather replies never surfaced in the
- * local history even after OpenChat, which is why this uses the push stream instead.
+ * BotFather navigates by EDITING a single message in place, so a bot button's callback data is only
+ * valid while that message still shows the bot list — once you drill into one bot, the message is
+ * edited and the other buttons' callback data returns DATA_INVALID. We therefore re-issue `/token`
+ * for every bot so each click acts on a fresh list message.
+ *
+ * Mechanism: subscribe to the live [TdGateway.updates] flow BEFORE sending (onSubscription — not
+ * onStart — guarantees registration on the replay=0 SharedFlow), funnel BotFather updates into an
+ * unlimited channel, and re-read authoritative content with GetMessage. GetChatHistory polling was
+ * unreliable (replies never surfaced even after OpenChat), hence the push stream.
  */
 class BotDiscovery(private val td: TdGateway) {
 
     private val tokenRegex = Regex("""\d{6,12}:[A-Za-z0-9_-]{35,}""")
 
-    suspend fun discover(timeoutMs: Long = 60_000L): List<DiscoveredBot> = withTimeout(timeoutMs) {
+    suspend fun discover(timeoutMs: Long = 120_000L): List<DiscoveredBot> = withTimeout(timeoutMs) {
         coroutineScope {
             android.util.Log.e(TAG, "discover() start")
             val botFatherId = td.send(TdApi.SearchPublicChat("botfather")).id
             android.util.Log.e(TAG, "botFatherId=$botFatherId")
 
-            // Changed/new message ids for the BotFather chat, pushed from the live update stream.
             val events = Channel<Long>(Channel.UNLIMITED)
             val subscribed = CompletableDeferred<Unit>()
             val collector = launch {
@@ -40,55 +41,26 @@ class BotDiscovery(private val td: TdGateway) {
                     when (u) {
                         is TdApi.UpdateNewMessage ->
                             if (u.message.chatId == botFatherId && !u.message.isOutgoing) events.trySend(u.message.id)
-                        is TdApi.UpdateMessageEdited ->
-                            if (u.chatId == botFatherId) events.trySend(u.messageId)
-                        is TdApi.UpdateMessageContent ->
-                            if (u.chatId == botFatherId) events.trySend(u.messageId)
+                        is TdApi.UpdateMessageEdited -> if (u.chatId == botFatherId) events.trySend(u.messageId)
+                        is TdApi.UpdateMessageContent -> if (u.chatId == botFatherId) events.trySend(u.messageId)
                         else -> {}
                     }
                 }
             }
             try {
                 subscribed.await()
-                // OpenChat so TDLib actively syncs and delivers updates for this chat.
                 td.send(TdApi.OpenChat(botFatherId))
-                android.util.Log.e(TAG, "subscribed + chat open; sending /mybots")
+                android.util.Log.e(TAG, "subscribed + chat open")
 
-                val mybotsId = sendText(botFatherId, "/mybots")
-                val listMsg = awaitMessage(events, botFatherId, stepTimeoutMs = 20_000L) { msg ->
-                    msg.id > mybotsId && inlineButtons(msg).isNotEmpty()
-                }
-                val botButtons = inlineButtons(listMsg)
-                android.util.Log.e(TAG, "bot list buttons=${botButtons.map { it.text }}")
-                if (botButtons.isEmpty()) return@coroutineScope emptyList()
+                // Enumerate bot usernames from a first /token list.
+                val usernames = tokenBotList(botFatherId, events)
+                android.util.Log.e(TAG, "bots=$usernames")
 
-                botButtons.mapNotNull { btn ->
-                    val botCbData = (btn.type as? TdApi.InlineKeyboardButtonTypeCallback)?.data
-                        ?: return@mapNotNull null
-                    val oldMenu = inlineButtons(listMsg).map { it.text }.toSet()
-                    android.util.Log.e(TAG, "click bot '${btn.text}'")
-                    td.send(TdApi.GetCallbackQueryAnswer(botFatherId, listMsg.id, TdApi.CallbackQueryPayloadData(botCbData)))
-
-                    // Menu may arrive as a new message OR an in-place edit of the list message.
-                    val menuMsg = awaitMessage(events, botFatherId, stepTimeoutMs = 20_000L) { msg ->
-                        val b = inlineButtons(msg)
-                        b.isNotEmpty() && (msg.id > listMsg.id || b.map { it.text }.toSet() != oldMenu)
-                    }
-                    val tokenBtn = inlineButtons(menuMsg).firstOrNull {
-                        it.text.contains("token", ignoreCase = true) || it.text.contains("API", ignoreCase = true)
-                    } ?: return@mapNotNull null
-                    val tokenCbData = (tokenBtn.type as? TdApi.InlineKeyboardButtonTypeCallback)?.data
-                        ?: return@mapNotNull null
-                    android.util.Log.e(TAG, "click token '${tokenBtn.text}' on msg=${menuMsg.id}")
-                    td.send(TdApi.GetCallbackQueryAnswer(botFatherId, menuMsg.id, TdApi.CallbackQueryPayloadData(tokenCbData)))
-
-                    // Token arrives as a new message OR an in-place edit of the menu message text.
-                    val tokenMsg = awaitMessage(events, botFatherId, stepTimeoutMs = 20_000L) { msg ->
-                        (msg.id >= menuMsg.id) && tokenRegex.containsMatchIn(messageText(msg))
-                    }
-                    val token = tokenRegex.find(messageText(tokenMsg))?.value ?: return@mapNotNull null
-                    android.util.Log.e(TAG, "token found for @${btn.text.trimStart('@')}")
-                    DiscoveredBot(username = btn.text.trimStart('@'), token = token)
+                usernames.mapNotNull { username ->
+                    runCatching { tokenForBot(botFatherId, events, username) }
+                        .onFailure { android.util.Log.e(TAG, "token failed for $username: ${it.message}") }
+                        .getOrNull()
+                        ?.let { DiscoveredBot(username.trimStart('@'), it) }
                 }
             } finally {
                 collector.cancel()
@@ -98,6 +70,26 @@ class BotDiscovery(private val td: TdGateway) {
     }
 
     // ── internals ──────────────────────────────────────────────────────────────
+
+    /** Sends /token and returns the bot-button labels (usernames) from the fresh list message. */
+    private suspend fun tokenBotList(chatId: Long, events: Channel<Long>): List<String> {
+        val cmdId = sendText(chatId, "/token")
+        val list = awaitMessage(events, chatId) { it.id > cmdId && inlineButtons(it).isNotEmpty() }
+        return inlineButtons(list).map { it.text }
+    }
+
+    /** Re-sends /token, clicks the button whose label equals [username], and parses the token reply. */
+    private suspend fun tokenForBot(chatId: Long, events: Channel<Long>, username: String): String? {
+        val cmdId = sendText(chatId, "/token")
+        val list = awaitMessage(events, chatId) { it.id > cmdId && inlineButtons(it).any { b -> b.text == username } }
+        val btn = inlineButtons(list).first { it.text == username }
+        val cbData = (btn.type as? TdApi.InlineKeyboardButtonTypeCallback)?.data ?: return null
+        android.util.Log.e(TAG, "click $username on msg=${list.id}")
+        td.send(TdApi.GetCallbackQueryAnswer(chatId, list.id, TdApi.CallbackQueryPayloadData(cbData)))
+        // Token arrives as an in-place edit of the list message (or a new message); match on content.
+        val tokenMsg = awaitMessage(events, chatId) { it.id >= list.id && tokenRegex.containsMatchIn(messageText(it)) }
+        return tokenRegex.find(messageText(tokenMsg))?.value
+    }
 
     private suspend fun sendText(chatId: Long, text: String): Long {
         val msg = td.send(TdApi.SendMessage(
@@ -115,7 +107,7 @@ class BotDiscovery(private val td: TdGateway) {
     private suspend fun awaitMessage(
         events: Channel<Long>,
         chatId: Long,
-        stepTimeoutMs: Long,
+        stepTimeoutMs: Long = 20_000L,
         predicate: (TdApi.Message) -> Boolean,
     ): TdApi.Message = withTimeout(stepTimeoutMs) {
         while (true) {
