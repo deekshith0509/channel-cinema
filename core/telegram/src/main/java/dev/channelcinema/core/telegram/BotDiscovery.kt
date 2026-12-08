@@ -1,6 +1,6 @@
 package dev.channelcinema.core.telegram
 
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
 import org.drinkless.tdlib.TdApi
 
@@ -11,8 +11,9 @@ data class DiscoveredBot(val username: String, val token: String)
  * Discovers all bots owned by the signed-in user by automating a conversation with @BotFather:
  *   /mybots → bot list keyboard → per-bot "API Token" button → token parsed from reply.
  *
- * The whole operation is bounded by [timeoutMs] (default 60 s).  Callers should run this on
- * a background dispatcher; it makes several sequential TDLib calls with short waits.
+ * Uses GetChatHistory polling (not updates flow) so there is no subscribe-before-send race.
+ * The TdClient SharedFlow has replay=0; a fast BotFather reply can arrive and be missed before
+ * updates.first() starts collecting. GetChatHistory always reflects the current chat state.
  */
 class BotDiscovery(private val td: TdGateway) {
 
@@ -24,58 +25,104 @@ class BotDiscovery(private val td: TdGateway) {
 
             // /mybots — BotFather replies with an inline keyboard listing the user's bots
             val mybotsMsgId = sendText(botFatherId, "/mybots")
-            val listMsg = waitForBotFatherReply(botFatherId, afterMsgId = mybotsMsgId)
+            // Wait for the reply: a new incoming message after mybotsMsgId
+            val listMsg = pollForNewMessage(botFatherId, afterMsgId = mybotsMsgId)
             val botButtons = inlineButtons(listMsg)
             if (botButtons.isEmpty()) return@withTimeout emptyList()
 
             botButtons.mapNotNull { btn ->
                 val callbackData = (btn.type as? TdApi.InlineKeyboardButtonTypeCallback)?.data
                     ?: return@mapNotNull null
-                // Click the button — BotFather replies with the per-bot management menu
+
+                // Click the bot's button — BotFather sends a new message with its management menu
                 td.send(TdApi.GetCallbackQueryAnswer(
                     botFatherId, listMsg.id,
                     TdApi.CallbackQueryPayloadData(callbackData),
                 ))
-                val menuMsg = waitForBotFatherReply(botFatherId, afterMsgId = listMsg.id)
-                val tokenBtn = inlineButtons(menuMsg).firstOrNull { it.text.contains("token", ignoreCase = true) || it.text.contains("API", ignoreCase = true) }
+                // BotFather may send a new message OR edit the existing one; handle both
+                val menuMsg = pollForBotFatherChange(botFatherId, refMsgId = listMsg.id, oldButtons = inlineButtons(listMsg))
+
+                val tokenBtn = inlineButtons(menuMsg)
+                    .firstOrNull { it.text.contains("token", ignoreCase = true) || it.text.contains("API", ignoreCase = true) }
                     ?: return@mapNotNull null
                 val tokenCallbackData = (tokenBtn.type as? TdApi.InlineKeyboardButtonTypeCallback)?.data
                     ?: return@mapNotNull null
+
+                // Click "API Token" — BotFather sends a new message with the raw token
                 td.send(TdApi.GetCallbackQueryAnswer(
                     botFatherId, menuMsg.id,
                     TdApi.CallbackQueryPayloadData(tokenCallbackData),
                 ))
-                val tokenMsg = waitForBotFatherReply(botFatherId, afterMsgId = menuMsg.id)
+                val tokenMsg = pollForNewMessage(botFatherId, afterMsgId = menuMsg.id)
                 val token = tokenRegex.find(messageText(tokenMsg)) ?: return@mapNotNull null
-                // Bot username is the button label, strip leading "@"
-                val username = btn.text.trimStart('@')
-                DiscoveredBot(username, token.value)
+
+                DiscoveredBot(username = btn.text.trimStart('@'), token = token.value)
             }
         }
 
-    private suspend fun sendText(chatId: Long, text: String): Long {
-        val msg = td.send(TdApi.SendMessage(
+    // ── internals ──────────────────────────────────────────────────────────────
+
+    private suspend fun sendText(chatId: Long, text: String): Long =
+        td.send(TdApi.SendMessage(
             chatId, null, null, null, null,
             TdApi.InputMessageText(TdApi.FormattedText(text, emptyArray<TdApi.TextEntity>()), null, false),
-        ))
-        return msg.id
-    }
+        )).id
 
-    private suspend fun waitForBotFatherReply(chatId: Long, afterMsgId: Long): TdApi.Message =
-        withTimeout(15_000L) {
-            td.updates.first { update ->
-                update is TdApi.UpdateNewMessage &&
-                    update.message.chatId == chatId &&
-                    update.message.id > afterMsgId &&
-                    update.message.isOutgoing.not()
-            }.let { (it as TdApi.UpdateNewMessage).message }
+    /**
+     * Polls GetChatHistory until there is an incoming message with id > [afterMsgId].
+     * Race-free: reads current chat state, never depends on update ordering.
+     */
+    private suspend fun pollForNewMessage(
+        chatId: Long,
+        afterMsgId: Long,
+        timeoutMs: Long = 15_000L,
+        pollMs: Long = 300L,
+    ): TdApi.Message = withTimeout(timeoutMs) {
+        while (true) {
+            // fromMessageId=0 returns the most recent messages; onlyLocal=false forces network fetch
+            val msgs = td.send(TdApi.GetChatHistory(chatId, 0, 0, 10, false)).messages ?: emptyArray()
+            val reply = msgs.filter { !it.isOutgoing && it.id > afterMsgId }.maxByOrNull { it.id }
+            if (reply != null) return@withTimeout reply
+            delay(pollMs)
         }
-
-    private fun inlineButtons(msg: TdApi.Message): List<TdApi.InlineKeyboardButton> {
-        val markup = msg.replyMarkup as? TdApi.ReplyMarkupInlineKeyboard ?: return emptyList()
-        return markup.rows.flatMap { it.toList() }
+        @Suppress("UNREACHABLE_CODE")
+        error("unreachable")
     }
+
+    /**
+     * Waits for BotFather to respond to a callback query.  BotFather may:
+     *   (a) send a NEW message  — id > refMsgId
+     *   (b) EDIT the ref message — same id, different keyboard buttons
+     * We detect both.
+     */
+    private suspend fun pollForBotFatherChange(
+        chatId: Long,
+        refMsgId: Long,
+        oldButtons: List<TdApi.InlineKeyboardButton>,
+        timeoutMs: Long = 15_000L,
+        pollMs: Long = 300L,
+    ): TdApi.Message = withTimeout(timeoutMs) {
+        val oldTexts = oldButtons.map { it.text }.toSet()
+        while (true) {
+            val msgs = td.send(TdApi.GetChatHistory(chatId, 0, 0, 10, false)).messages ?: emptyArray()
+            // Case (a): new message
+            val newer = msgs.filter { !it.isOutgoing && it.id > refMsgId }.maxByOrNull { it.id }
+            if (newer != null) return@withTimeout newer
+            // Case (b): refMsg was edited — buttons changed
+            val current = msgs.firstOrNull { it.id == refMsgId }
+            if (current != null) {
+                val newTexts = inlineButtons(current).map { it.text }.toSet()
+                if (newTexts != oldTexts && newTexts.isNotEmpty()) return@withTimeout current
+            }
+            delay(pollMs)
+        }
+        @Suppress("UNREACHABLE_CODE")
+        error("unreachable")
+    }
+
+    private fun inlineButtons(msg: TdApi.Message): List<TdApi.InlineKeyboardButton> =
+        (msg.replyMarkup as? TdApi.ReplyMarkupInlineKeyboard)?.rows?.flatMap { it.toList() } ?: emptyList()
 
     private fun messageText(msg: TdApi.Message): String =
-        ((msg.content as? TdApi.MessageText)?.text?.text) ?: ""
+        (msg.content as? TdApi.MessageText)?.text?.text ?: ""
 }
