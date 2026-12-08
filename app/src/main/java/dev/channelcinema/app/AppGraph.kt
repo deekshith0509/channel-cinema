@@ -189,12 +189,15 @@ class AppGraph(val app: Application, val slot: String = "main") {
         caps == null || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
     }
 
-    val playback = PlaybackCoordinator(app, scope, td, db, eligibility, config, settings, ::metered, { accountId.value }) { id, ev, d ->
-        scope.launch {
-            db.sessionLog().insert(SessionLogEntity(sessionId = id, at = System.currentTimeMillis(), event = ev, detailJson = LogRedactor.redact(d)))
-            db.sessionLog().trim(2000)
-        }
-    }
+    val playback = PlaybackCoordinator(
+        app, scope, td, db, eligibility, config, settings, ::metered, { accountId.value },
+        logSink = { id, ev, d ->
+            scope.launch {
+                db.sessionLog().insert(SessionLogEntity(sessionId = id, at = System.currentTimeMillis(), event = ev, detailJson = LogRedactor.redact(d)))
+                db.sessionLog().trim(2000)
+            }
+        },
+    )
 
     private val sourceChats = MutableStateFlow<Set<Long>>(emptySet())
 
