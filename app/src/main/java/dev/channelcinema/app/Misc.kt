@@ -167,52 +167,114 @@ fun SettingsScreen(graph: AppGraph, onTestLab: () -> Unit) {
         // ── Bot Streaming ─────────────────────────────────────────────────────
         Text("Bot Streaming", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 12.dp))
         Text(
-            "Add Telegram bot tokens to accelerate downloads via a private bot pool. " +
-                "Bots run on-device — no external server required.",
+            "Runs your own Telegram bots on-device for faster streaming. No external server.",
             style = MaterialTheme.typography.bodySmall,
             modifier = Modifier.padding(bottom = 4.dp),
         )
+
         var botEnabled by remember { mutableStateOf(graph.botSettings.enabled) }
-        var botTokenInput by remember { mutableStateOf("") }
         var botTokens by remember { mutableStateOf(graph.botSettings.loadBotTokens()) }
         var botStatus by remember { mutableStateOf("") }
         val channelReady = graph.botSettings.cacheChannelId != 0L
+
+        // Auto-discovery state
+        var discovering by remember { mutableStateOf(false) }
+        var discovered by remember { mutableStateOf<List<dev.channelcinema.core.telegram.DiscoveredBot>>(emptyList()) }
+        // Tokens selected in the discovery picker (by token string)
+        var selectedForAdd by remember { mutableStateOf<Set<String>>(emptySet()) }
+        var showPicker by remember { mutableStateOf(false) }
 
         Toggle("Use bot streaming", botEnabled) {
             botEnabled = it
             graph.botSettings.enabled = it
             graph.refreshBotProvider()
         }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(
-                value = botTokenInput,
-                onValueChange = { botTokenInput = it },
-                label = { Text("Bot token") },
-                placeholder = { Text("1234567890:ABCDEF…") },
-                modifier = Modifier.weight(1f),
-                singleLine = true,
-            )
-            Button(
-                onClick = {
-                    val token = botTokenInput.trim()
-                    if (token.isBlank()) return@Button
-                    val updated = (botTokens + token).distinct()
-                    botTokens = updated
-                    graph.botSettings.saveBotTokens(updated)
-                    botTokenInput = ""
-                    botStatus = "Connecting…"
-                    scope.launch {
-                        val count = graph.initBotEngine(listOf(token))
-                        graph.refreshBotProvider()
-                        botStatus = "$count bot(s) live"
+
+        // Primary action: auto-discover bots owned by this Telegram account
+        Button(
+            onClick = {
+                discovering = true
+                botStatus = "Contacting @BotFather…"
+                scope.launch {
+                    val result = runCatching { graph.discoverUserBots() }
+                    discovering = false
+                    result.onSuccess { bots ->
+                        if (bots.isEmpty()) {
+                            botStatus = "No bots found. Create one at @BotFather first."
+                        } else {
+                            discovered = bots
+                            // Pre-select bots not already added
+                            val existing = botTokens.toSet()
+                            selectedForAdd = bots.filter { it.token !in existing }.map { it.token }.toSet()
+                            showPicker = true
+                            botStatus = ""
+                        }
+                    }.onFailure {
+                        botStatus = "Discovery failed: ${it.message}"
+                    }
+                }
+            },
+            enabled = !discovering,
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text(if (discovering) "Discovering…" else "Auto-discover my bots") }
+
+        // Bot picker dialog
+        if (showPicker && discovered.isNotEmpty()) {
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = { showPicker = false },
+                title = { Text("Your bots") },
+                text = {
+                    androidx.compose.foundation.lazy.LazyColumn {
+                        items(discovered.size) { i ->
+                            val bot = discovered[i]
+                            val alreadyAdded = bot.token in botTokens
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                            ) {
+                                androidx.compose.material3.Checkbox(
+                                    checked = alreadyAdded || bot.token in selectedForAdd,
+                                    enabled = !alreadyAdded,
+                                    onCheckedChange = { checked ->
+                                        selectedForAdd = if (checked) selectedForAdd + bot.token
+                                        else selectedForAdd - bot.token
+                                    },
+                                )
+                                androidx.compose.foundation.layout.Column(Modifier.weight(1f)) {
+                                    Text("@${bot.username}", style = MaterialTheme.typography.bodyMedium)
+                                    if (alreadyAdded) Text("already added", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
                     }
                 },
-            ) { Text("Add") }
+                confirmButton = {
+                    TextButton(onClick = {
+                        showPicker = false
+                        val toAdd = discovered.filter { it.token in selectedForAdd && it.token !in botTokens }
+                        if (toAdd.isEmpty()) return@TextButton
+                        val newTokens = (botTokens + toAdd.map { it.token }).distinct()
+                        botTokens = newTokens
+                        graph.botSettings.saveBotTokens(newTokens)
+                        botStatus = "Connecting ${toAdd.size} bot(s)…"
+                        scope.launch {
+                            val count = graph.initBotEngine(toAdd.map { it.token })
+                            graph.refreshBotProvider()
+                            botStatus = "$count bot(s) live"
+                        }
+                    }) { Text("Add selected") }
+                },
+                dismissButton = { TextButton(onClick = { showPicker = false }) { Text("Cancel") } },
+            )
         }
+
+        // Active bot list
         if (botTokens.isNotEmpty()) {
+            val usernameByToken = discovered.associate { it.token to it.username }
             botTokens.forEach { token ->
                 Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                    Text("…${token.takeLast(10)}", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                    val label = usernameByToken[token]?.let { "@$it" } ?: "…${token.takeLast(10)}"
+                    Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
                     TextButton(onClick = {
                         val updated = botTokens.filter { it != token }
                         botTokens = updated

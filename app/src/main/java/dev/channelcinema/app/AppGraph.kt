@@ -23,6 +23,8 @@ import dev.channelcinema.core.sync.SavedMessagesSync
 import dev.channelcinema.core.telegram.AuthManager
 import dev.channelcinema.core.telegram.AuthUi
 import dev.channelcinema.core.telegram.BotChannelSetup
+import dev.channelcinema.core.telegram.BotDiscovery
+import dev.channelcinema.core.telegram.DiscoveredBot
 import dev.channelcinema.core.telegram.ChatCache
 import dev.channelcinema.core.telegram.EligibilityChecker
 import dev.channelcinema.core.telegram.Indexer
@@ -56,6 +58,10 @@ class AppGraph(val app: Application, val slot: String = "main") {
         private set
 
     val botChannelSetup by lazy { BotChannelSetup(td) }
+    private val botDiscovery by lazy { BotDiscovery(td) }
+
+    /** Discovers all bots the user owns via BotFather. UI-driven; not cached here. */
+    suspend fun discoverUserBots(): List<DiscoveredBot> = botDiscovery.discover()
 
     /**
      * Creates (or reuses) the bot engine and adds [tokens] to its pool.
