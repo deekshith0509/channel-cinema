@@ -39,6 +39,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import dev.channelcinema.core.database.ListEntity
 import dev.channelcinema.core.database.VideoFilter
@@ -179,6 +180,10 @@ fun SettingsScreen(graph: AppGraph, onTestLab: () -> Unit) {
 
         // Auto-discovery state
         var discovering by remember { mutableStateOf(false) }
+        // Keep screen on while discovery is running so the OS hibernation timer can't fire and
+        // SIGSTOP-freeze the process mid-coroutine, causing withTimeout to expire on wall-clock.
+        val view = LocalView.current
+        LaunchedEffect(discovering) { view.keepScreenOn = discovering }
         var discovered by remember { mutableStateOf<List<dev.channelcinema.core.telegram.DiscoveredBot>>(emptyList()) }
         // Tokens selected in the discovery picker (by token string)
         var selectedForAdd by remember { mutableStateOf<Set<String>>(emptySet()) }
