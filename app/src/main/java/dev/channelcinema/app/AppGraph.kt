@@ -61,7 +61,10 @@ class AppGraph(val app: Application, val slot: String = "main") {
     private val botDiscovery by lazy { BotDiscovery(td) }
 
     /** Discovers all bots the user owns via BotFather. UI-driven; not cached here. */
-    suspend fun discoverUserBots(): List<DiscoveredBot> = botDiscovery.discover()
+    suspend fun discoverUserBots(): List<DiscoveredBot> = withContext(Dispatchers.IO) {
+        android.util.Log.e("BotDiscovery", "discoverUserBots entered on IO")
+        botDiscovery.discover()
+    }
 
     /**
      * Creates (or reuses) the bot engine and adds [tokens] to its pool.

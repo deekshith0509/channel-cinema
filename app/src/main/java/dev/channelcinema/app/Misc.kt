@@ -201,9 +201,11 @@ fun SettingsScreen(graph: AppGraph, onTestLab: () -> Unit) {
                 discovering = true
                 botStatus = "Contacting @BotFather…"
                 scope.launch {
+                    android.util.Log.e("BotDiscovery", "onClick → calling discoverUserBots")
                     val result = runCatching { graph.discoverUserBots() }
                     discovering = false
                     result.onSuccess { bots ->
+                        android.util.Log.e("BotDiscovery", "success: ${bots.size} bots")
                         if (bots.isEmpty()) {
                             botStatus = "No bots found. Create one at @BotFather first."
                         } else {
@@ -215,7 +217,8 @@ fun SettingsScreen(graph: AppGraph, onTestLab: () -> Unit) {
                             botStatus = ""
                         }
                     }.onFailure {
-                        botStatus = "Discovery failed: ${it.message}"
+                        android.util.Log.e("BotDiscovery", "discovery failed", it)
+                        botStatus = "Discovery failed: ${it.javaClass.simpleName}: ${it.message}"
                     }
                 }
             },
