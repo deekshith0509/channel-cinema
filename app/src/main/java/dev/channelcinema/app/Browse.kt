@@ -209,8 +209,8 @@ fun LibraryScreen(graph: AppGraph, onSource: (Source) -> Unit, onPost: (Long, Lo
             if (sources.isEmpty()) item { Text("No sources yet. Tap + to add channels, groups or chats.", Modifier.padding(16.dp)) }
             items(sources.filter { !it.hidden }, key = { "${it.chatId}:${it.topicId}" }) { s ->
                 val ix = index.firstOrNull { it.chatId == s.chatId && it.topicId == s.topicId }
-                Row(Modifier.fillMaxWidth().clickable { onSource(s) }.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f).clickable { onSource(s) }.padding(12.dp)) {
                         Text(s.title, style = MaterialTheme.typography.titleMedium)
                         Text(
                             buildString {

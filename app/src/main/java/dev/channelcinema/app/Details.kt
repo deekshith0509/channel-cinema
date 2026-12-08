@@ -156,8 +156,11 @@ fun DetailsScreen(graph: AppGraph, host: MainActivity, dest: Dest.Details, onBac
             probeText?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
             Text("Bookmarks", style = MaterialTheme.typography.titleMedium)
             bookmarks.forEach { b ->
-                Row(Modifier.fillMaxWidth().clickable { scope.launch { play(v, if (inApp) null else defaultPlayer, b.positionMs) } }.padding(4.dp)) {
-                    Text("${fmtDur(b.positionMs / 1000)} ${b.label}${if (b.stale) " (stale)" else ""}", Modifier.weight(1f))
+                Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    Text(
+                        "${fmtDur(b.positionMs / 1000)} ${b.label}${if (b.stale) " (stale)" else ""}",
+                        Modifier.weight(1f).clickable { scope.launch { play(v, if (inApp) null else defaultPlayer, b.positionMs) } }.padding(4.dp),
+                    )
                     TextButton(onClick = { scope.launch { graph.db.bookmarks().delete(b.id) } }) { Text("Delete") }
                 }
             }
