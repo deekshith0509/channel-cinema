@@ -266,9 +266,9 @@ fun SettingsScreen(graph: AppGraph, onTestLab: () -> Unit) {
                         graph.botSettings.saveBotTokens(newTokens)
                         botStatus = "Connecting ${toAdd.size} bot(s)…"
                         scope.launch {
-                            val count = graph.initBotEngine(toAdd.map { it.token })
+                            val usernames = graph.initBotEngine(toAdd.map { it.token })
                             graph.refreshBotProvider()
-                            botStatus = "$count bot(s) live"
+                            botStatus = "${usernames.size} bot(s) live"
                         }
                     }) { Text("Add selected") }
                 },

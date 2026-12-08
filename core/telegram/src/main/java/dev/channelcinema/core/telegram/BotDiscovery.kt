@@ -14,15 +14,18 @@ data class DiscoveredBot(val username: String, val token: String)
 /**
  * Discovers all bots owned by the signed-in user by automating a @BotFather conversation.
  *
- * BotFather navigates by EDITING a single message in place, so a bot button's callback data is only
- * valid while that message still shows the bot list — once you drill into one bot, the message is
- * edited and the other buttons' callback data returns DATA_INVALID. We therefore re-issue `/token`
- * for every bot so each click acts on a fresh list message.
+ * Uses /mybots (not /token) because /mybots always creates a NEW message → triggers
+ * UpdateNewMessage reliably regardless of TDLib's local message cache state. /token can EDIT
+ * an existing message, which only triggers UpdateMessageEdited if the message is already cached —
+ * unreliable after repeated runs where BotFather's last message is the stale bot list.
+ *
+ * DATA_INVALID avoidance: BotFather edits a single message in place. After clicking bot #N the
+ * message changes, invalidating all other bots' callback data. Fix: re-send /mybots for every
+ * bot so each click uses fresh callback data from a brand-new message.
  *
  * Mechanism: subscribe to the live [TdGateway.updates] flow BEFORE sending (onSubscription — not
  * onStart — guarantees registration on the replay=0 SharedFlow), funnel BotFather updates into an
- * unlimited channel, and re-read authoritative content with GetMessage. GetChatHistory polling was
- * unreliable (replies never surfaced even after OpenChat), hence the push stream.
+ * unlimited channel, and re-read authoritative content with GetMessage.
  */
 class BotDiscovery(private val td: TdGateway) {
 
@@ -52,8 +55,7 @@ class BotDiscovery(private val td: TdGateway) {
                 td.send(TdApi.OpenChat(botFatherId))
                 android.util.Log.e(TAG, "subscribed + chat open")
 
-                // Enumerate bot usernames from a first /token list.
-                val usernames = tokenBotList(botFatherId, events)
+                val usernames = mybotsList(botFatherId, events)
                 android.util.Log.e(TAG, "bots=$usernames")
 
                 usernames.mapNotNull { username ->
@@ -71,24 +73,53 @@ class BotDiscovery(private val td: TdGateway) {
 
     // ── internals ──────────────────────────────────────────────────────────────
 
-    /** Sends /token and returns the bot-button labels (usernames) from the fresh list message. */
-    private suspend fun tokenBotList(chatId: Long, events: Channel<Long>): List<String> {
-        val cmdId = sendText(chatId, "/token")
-        val list = awaitMessage(events, chatId) { it.id > cmdId && inlineButtons(it).isNotEmpty() }
+    /** Sends /mybots (creates a NEW message → UpdateNewMessage, cache-independent) and returns bot labels. */
+    private suspend fun mybotsList(chatId: Long, events: Channel<Long>): List<String> {
+        drain(events)
+        sendText(chatId, "/mybots")
+        val list = awaitMessage(events, chatId) { inlineButtons(it).isNotEmpty() }
+        android.util.Log.e(TAG, "bot list buttons=${inlineButtons(list).map { it.text }}")
         return inlineButtons(list).map { it.text }
     }
 
-    /** Re-sends /token, clicks the button whose label equals [username], and parses the token reply. */
+    /**
+     * Re-sends /mybots for [username] to get fresh callback data, clicks the bot button to open the
+     * management menu, then clicks "API Token" to retrieve the token.
+     */
     private suspend fun tokenForBot(chatId: Long, events: Channel<Long>, username: String): String? {
-        val cmdId = sendText(chatId, "/token")
-        val list = awaitMessage(events, chatId) { it.id > cmdId && inlineButtons(it).any { b -> b.text == username } }
-        val btn = inlineButtons(list).first { it.text == username }
-        val cbData = (btn.type as? TdApi.InlineKeyboardButtonTypeCallback)?.data ?: return null
+        // Fresh /mybots → new message → UpdateNewMessage (no cache dependency, avoids DATA_INVALID)
+        drain(events)
+        sendText(chatId, "/mybots")
+        val list = awaitMessage(events, chatId) { inlineButtons(it).any { b -> b.text == username } }
+
+        // Click the bot's button; BotFather EDITS the same message to show its management menu
+        val botBtn = inlineButtons(list).first { it.text == username }
+        val botCbData = (botBtn.type as? TdApi.InlineKeyboardButtonTypeCallback)?.data ?: return null
+        drain(events)
         android.util.Log.e(TAG, "click $username on msg=${list.id}")
-        td.send(TdApi.GetCallbackQueryAnswer(chatId, list.id, TdApi.CallbackQueryPayloadData(cbData)))
-        // Token arrives as an in-place edit of the list message (or a new message); match on content.
-        val tokenMsg = awaitMessage(events, chatId) { it.id >= list.id && tokenRegex.containsMatchIn(messageText(it)) }
+        td.send(TdApi.GetCallbackQueryAnswer(chatId, list.id, TdApi.CallbackQueryPayloadData(botCbData)))
+
+        // list.id is now cached → UpdateMessageEdited will fire when BotFather edits it
+        val mgmt = awaitMessage(events, chatId, stepTimeoutMs = 15_000L) {
+            inlineButtons(it).any { b -> b.text.contains("API Token", ignoreCase = true) }
+        }
+        android.util.Log.e(TAG, "got mgmt menu for $username, buttons=${inlineButtons(mgmt).map { it.text }}")
+
+        // Click "API Token"
+        val tokenBtn = inlineButtons(mgmt).first { it.text.contains("API Token", ignoreCase = true) }
+        val tokenCbData = (tokenBtn.type as? TdApi.InlineKeyboardButtonTypeCallback)?.data ?: return null
+        drain(events)
+        td.send(TdApi.GetCallbackQueryAnswer(chatId, mgmt.id, TdApi.CallbackQueryPayloadData(tokenCbData)))
+
+        // Token arrives as a new message or an edit to mgmt message
+        val tokenMsg = awaitMessage(events, chatId) { tokenRegex.containsMatchIn(messageText(it)) }
+        android.util.Log.e(TAG, "got token for $username")
         return tokenRegex.find(messageText(tokenMsg))?.value
+    }
+
+    /** Discards any buffered events so the next [awaitMessage] only sees replies to the upcoming send. */
+    private fun drain(events: Channel<Long>) {
+        while (events.tryReceive().isSuccess) { /* discard */ }
     }
 
     private suspend fun sendText(chatId: Long, text: String): Long {

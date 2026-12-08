@@ -68,17 +68,14 @@ class AppGraph(val app: Application, val slot: String = "main") {
 
     /**
      * Creates (or reuses) the bot engine and adds [tokens] to its pool.
-     * Suspends until all bots are authorized. Returns the number of bots now live.
+     * Returns the @usernames of every bot now live (addBot returns the username).
      * Safe to call multiple times; existing bots are not removed.
      */
-    suspend fun initBotEngine(tokens: List<String>): Int = withContext(Dispatchers.IO) {
-        val creds = creds.value ?: return@withContext 0
+    suspend fun initBotEngine(tokens: List<String>): List<String> = withContext(Dispatchers.IO) {
+        val creds = creds.value ?: return@withContext emptyList()
         val sessionDir = File(app.noBackupFilesDir, "bots/$slot").also { it.mkdirs() }.absolutePath
         val engine = botEngine ?: BotEngine.create(creds.id, creds.hash, sessionDir).also { botEngine = it }
-        for (token in tokens) {
-            runCatching { engine.addBot(token) }
-        }
-        engine.botCount.toInt()
+        tokens.mapNotNull { token -> runCatching { engine.addBot(token) }.getOrNull() }
     }
 
     /**
@@ -88,7 +85,9 @@ class AppGraph(val app: Application, val slot: String = "main") {
     suspend fun setupBotChannel(): Long {
         val channelId = botChannelSetup.createCacheChannel()
         val tokens = botSettings.loadBotTokens()
-        val bots = botChannelSetup.addBots(channelId, tokens)
+        // addBot returns the @username; use those to promote bots in the channel
+        val usernames = initBotEngine(tokens)
+        botChannelSetup.addBots(channelId, usernames)
         botSettings.cacheChannelId = channelId
         botSettings.clearForwardCache()
         return channelId
